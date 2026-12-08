@@ -122,6 +122,7 @@ private struct HostSettingsDialogOutline: ViewModifier {
             if store.supportsClipboard {
                 items += ["clipboard-text-images", "clipboard-files", "clipboard-rate"]
             }
+            items += ["lowbw-bitrate", "lowbw-fps", "lowbw-scale", "lowbw-yuv444"]
 #endif
             return items + (store.addresses.items.isEmpty ? ["address-add"] : store.addresses.items.indices.map { "address-\($0)" })
         case .resolutions:
@@ -145,6 +146,27 @@ private struct HostSettingsDialogOutline: ViewModifier {
             store.clipboardPreferences.largeTransferLimitMBps = SettingsSlider.controllerValue(
                 store.clipboardPreferences.largeTransferLimitMBps,
                 in: FSClipboardHostPreferences.transferRateRange, forward: forward)
+        default: break
+        }
+    }
+
+    var isLowBandwidthRow: Bool { highlightedID?.hasPrefix("lowbw-") == true }
+    private func operateLowBandwidth(forward: Bool) {
+        guard let store, let id = highlightedID else { return }
+        func step<T: Equatable>(_ options: [T], _ current: T) -> T {
+            let index = options.firstIndex(of: current) ?? 0
+            return options[min(options.count - 1, max(0, index + (forward ? 1 : -1)))]
+        }
+        switch id {
+        case "lowbw-bitrate":
+            let table = LowBandwidthProfile.bitrateTableKbps
+            store.lowBandwidthProfile.bitrateKbps = step(table, table[store.lowBandwidthProfile.bitrateIndex])
+        case "lowbw-fps":
+            store.lowBandwidthProfile.frameRate = step(LowBandwidthProfile.frameRates, store.lowBandwidthProfile.frameRate)
+        case "lowbw-scale":
+            store.lowBandwidthProfile.resolutionScalePercent = step(
+                LowBandwidthProfile.resolutionScales, store.lowBandwidthProfile.resolutionScalePercent)
+        case "lowbw-yuv444": store.lowBandwidthProfile.yuv444.toggle()
         default: break
         }
     }
@@ -298,6 +320,7 @@ private struct HostSettingsDialogOutline: ViewModifier {
         case .main:
 #if !os(tvOS)
             if isClipboardRow { operateClipboard(forward: forward); break }
+            if isLowBandwidthRow { operateLowBandwidth(forward: forward); break }
 #endif
             if highlightedID == "target" {
                 let options = HostTargetDisplay.allCases
@@ -359,7 +382,7 @@ private struct HostSettingsDialogOutline: ViewModifier {
         switch layer {
         case .main:
 #if !os(tvOS)
-            if isClipboardRow {
+            if isClipboardRow || isLowBandwidthRow {
                 elements += [ControllerNavigationElement(control: backwardControl, action: "widgetOperationBackward"),
                              ControllerNavigationElement(control: forwardControl, action: "widgetOperationForward")]
                 break
@@ -871,6 +894,7 @@ private struct HostSettingsSwiftUIView: View {
                 }
 #if !os(tvOS)
                 if store.supportsClipboard { clipboardSection }
+                lowBandwidthSection
 #endif
                 group("Host IPs") {
                     SettingsEditableList(
@@ -1034,6 +1058,83 @@ private struct HostSettingsSwiftUIView: View {
     }
 
 #if !os(tvOS)
+    /// The bitrate slider moves over table indexes, so every stop is a round value.
+    private var lowBandwidthBitrateIndex: Binding<Double> {
+        Binding(
+            get: { Double(store.lowBandwidthProfile.bitrateIndex) },
+            set: { newValue in
+                let table = LowBandwidthProfile.bitrateTableKbps
+                store.lowBandwidthProfile.bitrateKbps = table[min(table.count - 1, max(0, Int(newValue.rounded())))]
+            }
+        )
+    }
+
+    private var lowBandwidthSection: some View {
+        group("Low-Bandwidth Apps (*_low)") {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Bitrate").font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%.0f Mbps", Double(store.lowBandwidthProfile.bitrateKbps) / 1000))
+                            .font(.system(.subheadline, design: .monospaced)).foregroundColor(.secondary)
+                    }
+                    SettingsSlider(
+                        value: lowBandwidthBitrateIndex,
+                        in: 0...Double(LowBandwidthProfile.bitrateTableKbps.count - 1),
+                        containerWidth: contentWidth - 72
+                    )
+                }
+                .padding(16)
+                .modifier(HostSettingsNavigationRow(navigation: navigation, id: "lowbw-bitrate", layers: [.main]))
+                divider
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Frame Rate").font(.subheadline.weight(.semibold))
+                    SettingsPicker(
+                        selection: Binding(get: { store.lowBandwidthProfile.frameRate }, set: { store.lowBandwidthProfile.frameRate = $0 }),
+                        options: LowBandwidthProfile.frameRates.map { SettingsPickerOption(value: $0, title: "\($0) FPS") },
+                        containerWidth: contentWidth - 72,
+                        fillsSelectedSegment: false
+                    )
+                }
+                .padding(16)
+                .modifier(HostSettingsNavigationRow(navigation: navigation, id: "lowbw-fps", layers: [.main]))
+                divider
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Resolution").font(.subheadline.weight(.semibold))
+                    SettingsPicker(
+                        selection: Binding(
+                            get: { store.lowBandwidthProfile.resolutionScalePercent },
+                            set: { store.lowBandwidthProfile.resolutionScalePercent = $0 }
+                        ),
+                        options: LowBandwidthProfile.resolutionScales.map { SettingsPickerOption(value: $0, title: "\($0)%") },
+                        containerWidth: contentWidth - 72,
+                        fillsSelectedSegment: false
+                    )
+                }
+                .padding(16)
+                .modifier(HostSettingsNavigationRow(navigation: navigation, id: "lowbw-scale", layers: [.main]))
+                divider
+                HStack {
+                    Text("Allow YUV 4:4:4").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    SettingsToggle(
+                        isOn: Binding(get: { store.lowBandwidthProfile.yuv444 }, set: { store.lowBandwidthProfile.yuv444 = $0 })
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(16)
+                .modifier(HostSettingsNavigationRow(navigation: navigation, id: "lowbw-yuv444", layers: [.main]))
+                divider
+                Text(store.lowBandwidthSummary)
+                    .font(usesCompactLayout ? .caption : .footnote)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+        }
+    }
+
     private var clipboardSection: some View {
         group("Clipboard") {
             VStack(spacing: 0) {
@@ -1261,6 +1362,9 @@ private struct FoundationHostDisplay: Identifiable {
     @Published private(set) var preferences: HostDisplayPreferences
 #if !os(tvOS)
     @Published var clipboardPreferences: FSClipboardHostPreferences
+    @Published var lowBandwidthProfile: LowBandwidthProfile
+    private let globalStreamWidth: Int32
+    private let globalStreamHeight: Int32
 #endif
     @Published var resolutions: SettingsEditableListModel<HostCustomResolution>
     @Published var addresses: SettingsEditableListModel<String>
@@ -1283,6 +1387,10 @@ private struct FoundationHostDisplay: Identifiable {
     init(host: TemporaryHost) {
         self.host = host
 #if !os(tvOS)
+        lowBandwidthProfile = LowBandwidthProfile.load(hostUUID: host.uuid)
+        let globalSettings = DataManager().getSettings()
+        globalStreamWidth = globalSettings?.width?.int32Value ?? 0
+        globalStreamHeight = globalSettings?.height?.int32Value ?? 0
         clipboardPreferences = DataManager().hostClipboardPreferences(forHostUUID: host.uuid)
         supportsClipboard = FoundationClipboardUI.supportsClipboardSettings(for: host.uuid ?? host.activeAddress ?? "")
 #else
@@ -1445,6 +1553,24 @@ private struct FoundationHostDisplay: Identifiable {
         preferences.physicalDisplayName = display.title
     }
 
+#if !os(tvOS)
+    /// What a "*_low" app will request, based on the resolution this host would use.
+    var lowBandwidthSummary: String {
+        var width = globalStreamWidth
+        var height = globalStreamHeight
+        if let selected = resolutions.selectedItem {
+            width = selected.width
+            height = selected.height
+        }
+        let scale = lowBandwidthProfile.resolutionScalePercent
+        let size = width > 0 && height > 0
+            ? "\(LowBandwidthProfile.scaledDimension(width, percent: scale)) × \(LowBandwidthProfile.scaledDimension(height, percent: scale))"
+            : "\(scale)%"
+        return "Used for host apps whose name ends with _low, e.g. Desktop_low. "
+            + "Streams \(size) at \(lowBandwidthProfile.frameRate) FPS, \(lowBandwidthProfile.bitrateKbps / 1000) Mbps."
+    }
+#endif
+
     func finish() {
         guard !closed else { return }
         closed = true
@@ -1455,6 +1581,7 @@ private struct FoundationHostDisplay: Identifiable {
         manager.saveHostDisplayPreferences(preferences, for: host)
 #if !os(tvOS)
         manager.saveHostClipboardPreferences(clipboardPreferences, for: host)
+        lowBandwidthProfile.save(hostUUID: host.uuid)
 #endif
         let editedAddresses = Set(addresses.items)
         let addedEndpoints = Set(editedAddresses.subtracting(originalAddresses).map {

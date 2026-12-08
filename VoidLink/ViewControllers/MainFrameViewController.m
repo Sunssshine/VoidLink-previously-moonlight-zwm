@@ -1159,6 +1159,12 @@ static NSMutableSet* hostList;
 - (void) reloadStreamConfig:(TemporaryApp *)app {
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* streamSettings = [dataMan getSettings];
+    // Apps named "*_low" (e.g. Desktop_low) stream with the host's low-bandwidth
+    // profile. A nil app means a mid-stream reload, so use the app being streamed.
+    TemporaryApp *profileApp = app ? app : launchedApp;
+    NSInteger lowBandwidthScale = [dataMan applyLowBandwidthProfileToSettings:streamSettings
+                                                                     hostUUID:profileApp.host.uuid
+                                                                      appName:profileApp.name];
     [VideoDecoderRenderer setFrameInterpolationEnabled: streamSettings.framePacingMode.intValue == FramePacingModeInterpolation];
     _streamConfig.frameRate = [streamSettings.framerate intValue];
     if (@available(iOS 10.3, *)) {
@@ -1187,7 +1193,12 @@ static NSMutableSet* hostList;
                 _streamConfig.height = resolution.height;
             }
         }
-        
+
+        if (lowBandwidthScale > 0 && lowBandwidthScale < 100) {
+            _streamConfig.width = [DataManager lowBandwidthScaledDimension:_streamConfig.width percent:lowBandwidthScale];
+            _streamConfig.height = [DataManager lowBandwidthScaledDimension:_streamConfig.height percent:lowBandwidthScale];
+        }
+
         NSLog(@"target resolution %d, %d", _streamConfig.width, _streamConfig.height);
     }
     

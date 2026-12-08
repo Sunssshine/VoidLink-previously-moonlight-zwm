@@ -491,3 +491,91 @@ final class DataManager: NSObject {
         )
     }
 }
+
+// MARK: - Low-bandwidth apps (*_low)
+
+/// Stream overrides for host apps whose name ends with "_low", for example a
+/// second Sunshine "Desktop_low" entry meant for mobile internet. Stored per
+/// host in UserDefaults; the global settings are never changed by it.
+struct LowBandwidthProfile: Equatable {
+    static let appNameSuffix = "_low"
+    static let bitrateTableKbps: [Int] = [
+        1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000,
+        12_000, 15_000, 20_000, 25_000, 30_000, 40_000, 50_000,
+    ]
+    static let frameRates: [Int] = [30, 60, 120]
+    static let resolutionScales: [Int] = [100, 75, 50]
+
+    var bitrateKbps = 6_000
+    var frameRate = 60
+    var resolutionScalePercent = 50
+    var yuv444 = false
+
+    static func applies(toAppName name: String?) -> Bool {
+        guard let name else { return false }
+        return name.lowercased().hasSuffix(appNameSuffix)
+    }
+
+    private static func defaultsKey(_ hostUUID: String) -> String {
+        "VoidLink.lowBandwidthProfile." + hostUUID
+    }
+
+    static func load(hostUUID: String?) -> LowBandwidthProfile {
+        var profile = LowBandwidthProfile()
+        guard let hostUUID, !hostUUID.isEmpty,
+              let stored = UserDefaults.standard.dictionary(forKey: defaultsKey(hostUUID)) else { return profile }
+        if let value = stored["bitrateKbps"] as? Int, bitrateTableKbps.contains(value) { profile.bitrateKbps = value }
+        if let value = stored["frameRate"] as? Int, frameRates.contains(value) { profile.frameRate = value }
+        if let value = stored["resolutionScalePercent"] as? Int, resolutionScales.contains(value) {
+            profile.resolutionScalePercent = value
+        }
+        if let value = stored["yuv444"] as? Bool { profile.yuv444 = value }
+        return profile
+    }
+
+    func save(hostUUID: String?) {
+        guard let hostUUID, !hostUUID.isEmpty else { return }
+        UserDefaults.standard.set([
+            "bitrateKbps": bitrateKbps,
+            "frameRate": frameRate,
+            "resolutionScalePercent": resolutionScalePercent,
+            "yuv444": yuv444,
+        ], forKey: Self.defaultsKey(hostUUID))
+    }
+
+    var bitrateIndex: Int {
+        Self.bitrateTableKbps.firstIndex(where: { bitrateKbps <= $0 }) ?? (Self.bitrateTableKbps.count - 1)
+    }
+
+    /// Scales one stream dimension and keeps it even, as video encoders expect.
+    static func scaledDimension(_ value: Int32, percent: Int) -> Int32 {
+        guard percent > 0, percent < 100, value > 0 else { return value }
+        let scaled = Int32((Double(value) * Double(percent) / 100).rounded())
+        return max(2, scaled - scaled % 2)
+    }
+}
+
+extension DataManager {
+    /// Applies the host's low-bandwidth profile to a settings copy when the app
+    /// name ends with "_low". Changes frame rate, bitrate and YUV 4:4:4 on that
+    /// copy only; nothing is saved. Returns the resolution scale in percent
+    /// that the caller applies after its own resolution logic, or 0 when the
+    /// app is not a low-bandwidth app.
+    @discardableResult
+    @objc(applyLowBandwidthProfileToSettings:hostUUID:appName:)
+    func applyLowBandwidthProfile(to settings: TemporarySettings?, hostUUID: String?, appName: String?) -> Int {
+        guard LowBandwidthProfile.applies(toAppName: appName) else { return 0 }
+        let profile = LowBandwidthProfile.load(hostUUID: hostUUID)
+        if let settings {
+            settings.framerate = NSNumber(value: profile.frameRate)
+            settings.bitrate = NSNumber(value: profile.bitrateKbps)
+            settings.enableYUV444 = settings.enableYUV444 && profile.yuv444
+        }
+        return profile.resolutionScalePercent
+    }
+
+    @objc(lowBandwidthScaledDimension:percent:)
+    static func lowBandwidthScaledDimension(_ value: Int32, percent: Int) -> Int32 {
+        LowBandwidthProfile.scaledDimension(value, percent: percent)
+    }
+}

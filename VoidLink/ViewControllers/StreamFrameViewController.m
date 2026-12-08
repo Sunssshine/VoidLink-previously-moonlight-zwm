@@ -678,7 +678,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     }
     
     if (reloadSettings) {
-        _settings = [[[DataManager alloc] init] getSettings];  //StreamFrameViewController retrieve the settings here.
+        _settings = [self loadStreamSettings];  //StreamFrameViewController retrieve the settings here.
     }
     _oscProfile = [[OSCProfilesManager sharedManager:CGRectZero] getSelectedProfile];
     
@@ -998,7 +998,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     [UIApplication sharedApplication].idleTimerDisabled = YES;
     
-    _settings = [[[DataManager alloc] init] getSettings];  //StreamFrameViewController retrieve the settings here.
+    _settings = [self loadStreamSettings];  //StreamFrameViewController retrieve the settings here.
     
     _stageLabel = [[UILabel alloc] init];
     [_stageLabel setUserInteractionEnabled:NO];
@@ -2654,8 +2654,19 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     NSLog(@"dealloc StreamFrameViewController %f", CACurrentMediaTime());
 }
 
+// Settings as streamed: apps named "*_low" (e.g. Desktop_low) get the host's
+// low-bandwidth frame rate, bitrate and YUV 4:4:4 choice, like MainFrameViewController.
+- (TemporarySettings *)loadStreamSettings {
+    DataManager *dataMan = [[DataManager alloc] init];
+    TemporarySettings *settings = [dataMan getSettings];
+    [dataMan applyLowBandwidthProfileToSettings:settings
+                                       hostUUID:self.streamConfig.hostUUID
+                                        appName:self.streamConfig.appName];
+    return settings;
+}
+
 - (void)setupTimer {
-    TemporarySettings* tempSettings = [[[DataManager alloc] init] getSettings];  //StreamFrameViewController retrieve the settings here.
+    TemporarySettings* tempSettings = [self loadStreamSettings];  //StreamFrameViewController retrieve the settings here.
     safeTimer = [[SafeTimer alloc] initWithInterval:1.0/tempSettings.framerate.intValue delay:0 queueLabel:@"streamview.timer" handler:^{
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             LiSendKeyboardEvent(0xFF, KEY_ACTION_UP, 0);
