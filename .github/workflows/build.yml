@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     name: Build VoidLink IPA (Release)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout
@@ -16,6 +16,12 @@ jobs:
 
       - name: Checkout submodules
         run: "git submodule update --init --recursive"
+
+      - name: Select Xcode 26
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$X" ]; then ls -d /Applications/Xcode*.app; echo "No Xcode 26 on this image"; exit 1; fi
+          sudo xcode-select -s "$X"
 
       - name: Xcode version
         run: xcodebuild -version
