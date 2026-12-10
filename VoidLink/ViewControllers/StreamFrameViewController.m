@@ -1916,6 +1916,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void)connectionTerminated:(int)errorCode {
 #if !TARGET_OS_TV
+    [StreamFrameViewController hideRestartCoverAnimated:NO];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self endStreamOrientationLock];
     });
@@ -2107,6 +2108,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
 #if !TARGET_OS_TV
+    [StreamFrameViewController hideRestartCoverAnimated:NO];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self endStreamOrientationLock];
     });
@@ -2154,6 +2156,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void) launchFailed:(NSString*)message {
     Log(LOG_I, @"Launch failed: %@", message);
+#if !TARGET_OS_TV
+    [StreamFrameViewController hideRestartCoverAnimated:NO];
+#endif
     
     dispatch_async(dispatch_get_main_queue(), ^{
 #if !TARGET_OS_TV
@@ -2272,6 +2277,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void) videoContentShown {
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        [StreamFrameViewController hideRestartCoverAnimated:YES];
+#endif
         [self->_spinner stopAnimating];
         [self.view setBackgroundColor:[UIColor blackColor]];
 
@@ -2571,10 +2579,76 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [self returnToMainFrame];
     return YES;
 }
+
+// While the stream restarts for a new orientation, the last picture stays on screen: a snapshot of
+// the window is put over everything, turns with the device, and goes away when the new stream
+// shows its first frame (or after a timeout, or when the connection fails).
+static UIView *restartCover;
+static NSUInteger restartCoverGeneration;
+
+- (void)coverStreamForRestartIfTurningTo:(CGSize)size
+                             coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return;
+    if (size.width <= 0 || size.height <= 0) return;
+    BOOL portraitTarget = size.height > size.width;
+    BOOL portraitStream = self.streamConfig.height > self.streamConfig.width;
+    if (portraitTarget == portraitStream) return;
+
+    UIWindow *window = self.view.window;
+    UIView *frozen = [window snapshotViewAfterScreenUpdates:NO];
+    if (!window || !frozen) return;
+
+    [StreamFrameViewController hideRestartCoverAnimated:NO];
+    UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
+    cover.backgroundColor = UIColor.blackColor;
+    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    frozen.frame = cover.bounds;
+    frozen.autoresizingMask = UIViewAutoresizingNone;
+    [cover addSubview:frozen];
+    [window addSubview:cover];
+    restartCover = cover;
+    NSUInteger generation = ++restartCoverGeneration;
+
+    CGSize from = frozen.bounds.size;
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
+        // Fit the old picture into the new shape while the window turns
+        CGFloat scale = from.width > 0 && from.height > 0 ? MIN(size.width / from.width, size.height / from.height) : 1;
+        frozen.center = CGPointMake(size.width / 2, size.height / 2);
+        frozen.transform = CGAffineTransformMakeScale(scale, scale);
+    } completion:nil];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation == restartCoverGeneration) [StreamFrameViewController hideRestartCoverAnimated:YES];
+    });
+}
+
++ (void)hideRestartCoverAnimated:(BOOL)animated {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self hideRestartCoverAnimated:animated]; });
+        return;
+    }
+    UIView *cover = restartCover;
+    if (!cover) return;
+    restartCover = nil;
+    restartCoverGeneration++;
+    if (!animated) {
+        [cover removeFromSuperview];
+        return;
+    }
+    [UIView animateWithDuration:0.2 animations:^{
+        cover.alpha = 0;
+    } completion:^(BOOL finished) {
+        [cover removeFromSuperview];
+    }];
+}
 #endif
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+
+#if !TARGET_OS_TV
+    [self coverStreamForRestartIfTurningTo:size coordinator:coordinator];
+#endif
 
     NSUInteger resizeGeneration = ++_viewResizeGeneration;
     // Keep the video container's current size during UIKit's rotation animation.
@@ -2592,6 +2666,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 #if !TARGET_OS_TV
             [self.view layoutIfNeeded];
             if ([self restartStreamIfOrientationChanged]) return;
+            [StreamFrameViewController hideRestartCoverAnimated:YES]; // no restart after all
 #endif
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
