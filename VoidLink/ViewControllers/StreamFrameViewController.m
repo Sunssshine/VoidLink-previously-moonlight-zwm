@@ -2551,6 +2551,28 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 #endif
 
+#if !TARGET_OS_TV
+// The stream resolution follows the device orientation (see +[MainFrameViewController
+// streamFollowsOrientation]). When the window has turned between landscape and portrait, leave the
+// stream and let the main view launch the same app again; it computes the swapped resolution.
+- (BOOL)restartStreamIfOrientationChanged {
+    static CFTimeInterval lastRestart = 0;
+    if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return NO;
+    CGSize size = self.view.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return NO;
+    BOOL portraitWindow = size.height > size.width;
+    BOOL portraitStream = self.streamConfig.height > self.streamConfig.width;
+    if (portraitWindow == portraitStream) return NO;
+    // Never restart in a loop if the swapped resolution cannot be applied for some reason
+    if (CACurrentMediaTime() - lastRestart < 3.0) return NO;
+    lastRestart = CACurrentMediaTime();
+    Log(LOG_I, @"Window orientation changed: restarting the stream with the swapped resolution");
+    [self.mainFrameViewcontroller relaunchStreamedAppAfterReturn];
+    [self returnToMainFrame];
+    return YES;
+}
+#endif
+
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
 
@@ -2567,6 +2589,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (resizeGeneration != self->_viewResizeGeneration) return;
+#if !TARGET_OS_TV
+            [self.view layoutIfNeeded];
+            if ([self restartStreamIfOrientationChanged]) return;
+#endif
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             [UIView performWithoutAnimation:^{

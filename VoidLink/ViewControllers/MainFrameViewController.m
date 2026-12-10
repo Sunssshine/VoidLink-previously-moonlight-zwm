@@ -115,6 +115,7 @@ static NSArray<UIBarButtonItem *> *VLBarButtonItems(UIBarButtonItem *first, UIBa
     id navBarAppearanceStandard;
     bool _viewJustAppeared;
     TemporaryApp * launchedApp;
+    TemporaryApp * _appToRelaunch; // launched again as soon as the stream view is gone
 
     NSTimer *_foregroundHostUpdateTimer;
     
@@ -1199,6 +1200,24 @@ static NSMutableSet* hostList;
             _streamConfig.height = [DataManager lowBandwidthScaledDimension:_streamConfig.height percent:lowBandwidthScale];
         }
 
+#if !TARGET_OS_TV
+        // Follow how the device is held: 2732x2048 becomes 2048x2732 when the window is in
+        // portrait, and back. The host sees the requested size on every connect and can give
+        // its desktop the same shape.
+        if ([MainFrameViewController streamFollowsOrientation] &&
+            !(UIScreen.screens.count > 1 && streamSettings.externalDisplayMode.intValue == 1)) {
+            UIWindow *window = self.view.window ?: UIApplication.sharedApplication.windows.firstObject;
+            CGSize windowSize = window.bounds.size;
+            BOOL portraitWindow = windowSize.height > windowSize.width;
+            BOOL portraitStream = _streamConfig.height > _streamConfig.width;
+            if (windowSize.width > 0 && portraitWindow != portraitStream) {
+                int width = _streamConfig.width;
+                _streamConfig.width = _streamConfig.height;
+                _streamConfig.height = width;
+            }
+        }
+#endif
+
         NSLog(@"target resolution %d, %d", _streamConfig.width, _streamConfig.height);
     }
     
@@ -1442,6 +1461,24 @@ static NSMutableSet* hostList;
     if(self.revealViewController.isStreaming) return;
     [self prepareToStreamApp:app];
     [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+}
+
+// The stream resolution follows the device orientation on iPad. Off with
+// `defaults write ... VoidLink.streamFollowsOrientation -bool NO`; there is no settings entry.
++ (BOOL)streamFollowsOrientation {
+#if TARGET_OS_TV
+    return NO;
+#else
+    if (PublicUtils.isIPhone) return NO;
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:@"VoidLink.streamFollowsOrientation"];
+    return value == nil || [value boolValue];
+#endif
+}
+
+// Called by the stream view before it leaves: start the same app again once it is gone
+// (see viewDidAppear), so that the new stream picks up the new orientation.
+- (void)relaunchStreamedAppAfterReturn {
+    _appToRelaunch = launchedApp;
 }
 
 - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
@@ -2804,6 +2841,13 @@ static NSMutableSet* hostList;
     
     [[self revealViewController] setPrimaryViewController:self];
     self.revealViewController.isStreaming = false; // tell the revealViewController streaming is finished
+    if (_appToRelaunch) {
+        TemporaryApp *app = _appToRelaunch;
+        _appToRelaunch = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self launchApp:app];
+        });
+    }
     [self.hostCollectionVC refreshVisibleHostCards];
     if (@available(iOS 13.0, *)) {
         if (ControllerNavigator.uiNavigationDelegate == self ||
