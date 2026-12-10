@@ -116,6 +116,7 @@ static NSArray<UIBarButtonItem *> *VLBarButtonItems(UIBarButtonItem *first, UIBa
     bool _viewJustAppeared;
     TemporaryApp * launchedApp;
     TemporaryApp * _appToRelaunch; // launched again as soon as the stream view is gone
+    NSNumber * _relaunchPortrait;  // orientation the relaunched stream must have (the window may still be turning)
 
     NSTimer *_foregroundHostUpdateTimer;
     
@@ -1208,8 +1209,9 @@ static NSMutableSet* hostList;
             !(UIScreen.screens.count > 1 && streamSettings.externalDisplayMode.intValue == 1)) {
             UIWindow *window = self.view.window ?: UIApplication.sharedApplication.windows.firstObject;
             CGSize windowSize = window.bounds.size;
-            BOOL portraitWindow = windowSize.height > windowSize.width;
+            BOOL portraitWindow = _relaunchPortrait ? _relaunchPortrait.boolValue : windowSize.height > windowSize.width;
             BOOL portraitStream = _streamConfig.height > _streamConfig.width;
+            _relaunchPortrait = nil;
             if (windowSize.width > 0 && portraitWindow != portraitStream) {
                 int width = _streamConfig.width;
                 _streamConfig.width = _streamConfig.height;
@@ -1477,8 +1479,9 @@ static NSMutableSet* hostList;
 
 // Called by the stream view before it leaves: start the same app again once it is gone
 // (see viewDidAppear), so that the new stream picks up the new orientation.
-- (void)relaunchStreamedAppAfterReturn {
+- (void)relaunchStreamedAppAfterReturnInPortrait:(BOOL)portrait {
     _appToRelaunch = launchedApp;
+    _relaunchPortrait = @(portrait);
 }
 
 - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
@@ -2844,8 +2847,15 @@ static NSMutableSet* hostList;
     if (_appToRelaunch) {
         TemporaryApp *app = _appToRelaunch;
         _appToRelaunch = nil;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self launchApp:app];
+            // The window may still be turning. If the stream view did not come up, try once more.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (self.navigationController.topViewController == self) {
+                    self.revealViewController.isStreaming = false;
+                    [self launchApp:app];
+                }
+            });
         });
     }
     [self.hostCollectionVC refreshVisibleHostCards];

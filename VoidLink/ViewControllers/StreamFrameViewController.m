@@ -2561,65 +2561,64 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 #if !TARGET_OS_TV
 // The stream resolution follows the device orientation (see +[MainFrameViewController
-// streamFollowsOrientation]). When the window has turned between landscape and portrait, leave the
-// stream and let the main view launch the same app again; it computes the swapped resolution.
-- (BOOL)restartStreamIfOrientationChanged {
-    static CFTimeInterval lastRestart = 0;
-    if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return NO;
-    CGSize size = self.view.bounds.size;
-    if (size.width <= 0 || size.height <= 0) return NO;
-    BOOL portraitWindow = size.height > size.width;
-    BOOL portraitStream = self.streamConfig.height > self.streamConfig.width;
-    if (portraitWindow == portraitStream) return NO;
-    // Never restart in a loop if the swapped resolution cannot be applied for some reason
-    if (CACurrentMediaTime() - lastRestart < 3.0) return NO;
-    lastRestart = CACurrentMediaTime();
-    Log(LOG_I, @"Window orientation changed: restarting the stream with the swapped resolution");
-    [self.mainFrameViewcontroller relaunchStreamedAppAfterReturn];
-    [self returnToMainFrame];
-    return YES;
-}
-
-// While the stream restarts for a new orientation, the last picture stays on screen: a snapshot of
-// the window is put over everything, turns with the device, and goes away when the new stream
-// shows its first frame (or after a timeout, or when the connection fails).
+// streamFollowsOrientation]). When the window turns between landscape and portrait, the stream is
+// left and the main view launches the same app again with the swapped resolution.
+//
+// To make this look like an ordinary rotation, a snapshot of the window is put over everything
+// when the turn starts. It turns with the device and fills the new shape, the reconnect happens
+// underneath at the same time, and the snapshot fades into the new stream when that shows its first
+// frame (or after a timeout, or when the connection fails).
 static UIView *restartCover;
 static NSUInteger restartCoverGeneration;
 
-- (void)coverStreamForRestartIfTurningTo:(CGSize)size
-                             coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
-    if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return;
-    if (size.width <= 0 || size.height <= 0) return;
+- (BOOL)beginOrientationRestartForSize:(CGSize)size
+                           coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    static CFTimeInterval lastRestart = 0;
+    if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return NO;
+    if (size.width <= 0 || size.height <= 0) return NO;
     BOOL portraitTarget = size.height > size.width;
     BOOL portraitStream = self.streamConfig.height > self.streamConfig.width;
-    if (portraitTarget == portraitStream) return;
+    if (portraitTarget == portraitStream) return NO;
+    // Never restart in a loop if the swapped resolution cannot be applied for some reason
+    if (CACurrentMediaTime() - lastRestart < 3.0) return NO;
+    lastRestart = CACurrentMediaTime();
+    Log(LOG_I, @"Window orientation changes: restarting the stream with the swapped resolution");
 
     UIWindow *window = self.view.window;
     UIView *frozen = [window snapshotViewAfterScreenUpdates:NO];
-    if (!window || !frozen) return;
+    if (window && frozen) {
+        [StreamFrameViewController hideRestartCoverAnimated:NO];
+        UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
+        cover.backgroundColor = UIColor.blackColor;
+        cover.clipsToBounds = YES;
+        cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        frozen.frame = cover.bounds;
+        frozen.autoresizingMask = UIViewAutoresizingNone;
+        [cover addSubview:frozen];
+        [window addSubview:cover];
+        restartCover = cover;
+        NSUInteger generation = ++restartCoverGeneration;
 
-    [StreamFrameViewController hideRestartCoverAnimated:NO];
-    UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
-    cover.backgroundColor = UIColor.blackColor;
-    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    frozen.frame = cover.bounds;
-    frozen.autoresizingMask = UIViewAutoresizingNone;
-    [cover addSubview:frozen];
-    [window addSubview:cover];
-    restartCover = cover;
-    NSUInteger generation = ++restartCoverGeneration;
+        CGSize from = frozen.bounds.size;
+        [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
+            // The old picture fills the new shape while the window turns, like a system rotation
+            CGFloat scale = from.width > 0 && from.height > 0 ? MAX(size.width / from.width, size.height / from.height) : 1;
+            frozen.center = CGPointMake(size.width / 2, size.height / 2);
+            frozen.transform = CGAffineTransformMakeScale(scale, scale);
+        } completion:nil];
 
-    CGSize from = frozen.bounds.size;
-    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
-        // Fit the old picture into the new shape while the window turns
-        CGFloat scale = from.width > 0 && from.height > 0 ? MIN(size.width / from.width, size.height / from.height) : 1;
-        frozen.center = CGPointMake(size.width / 2, size.height / 2);
-        frozen.transform = CGAffineTransformMakeScale(scale, scale);
-    } completion:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (generation == restartCoverGeneration) [StreamFrameViewController hideRestartCoverAnimated:YES];
+        });
+    }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (generation == restartCoverGeneration) [StreamFrameViewController hideRestartCoverAnimated:YES];
+    // Reconnect while the rotation animates. Pending resize work of this view is dropped.
+    ++_viewResizeGeneration;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.mainFrameViewcontroller relaunchStreamedAppAfterReturnInPortrait:portraitTarget];
+        [self returnToMainFrame];
     });
+    return YES;
 }
 
 + (void)hideRestartCoverAnimated:(BOOL)animated {
@@ -2635,7 +2634,7 @@ static NSUInteger restartCoverGeneration;
         [cover removeFromSuperview];
         return;
     }
-    [UIView animateWithDuration:0.2 animations:^{
+    [UIView animateWithDuration:0.3 animations:^{
         cover.alpha = 0;
     } completion:^(BOOL finished) {
         [cover removeFromSuperview];
@@ -2647,7 +2646,7 @@ static NSUInteger restartCoverGeneration;
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
 
 #if !TARGET_OS_TV
-    [self coverStreamForRestartIfTurningTo:size coordinator:coordinator];
+    if ([self beginOrientationRestartForSize:size coordinator:coordinator]) return;
 #endif
 
     NSUInteger resizeGeneration = ++_viewResizeGeneration;
@@ -2663,11 +2662,6 @@ static NSUInteger restartCoverGeneration;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (resizeGeneration != self->_viewResizeGeneration) return;
-#if !TARGET_OS_TV
-            [self.view layoutIfNeeded];
-            if ([self restartStreamIfOrientationChanged]) return;
-            [StreamFrameViewController hideRestartCoverAnimated:YES]; // no restart after all
-#endif
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             [UIView performWithoutAnimation:^{

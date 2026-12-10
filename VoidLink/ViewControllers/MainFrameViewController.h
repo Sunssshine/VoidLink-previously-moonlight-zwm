@@ -59,7 +59,7 @@
 - (void)quitApp:(TemporaryApp *)app showLoadingFrame:(BOOL)showLoadingFrame completion:(void (^)(BOOL success))completion NS_SWIFT_NAME(quitApp(_:showLoadingFrame:completion:));
 - (void)launchApp:(TemporaryApp *)app;
 + (BOOL)streamFollowsOrientation;
-- (void)relaunchStreamedAppAfterReturn;
+- (void)relaunchStreamedAppAfterReturnInPortrait:(BOOL)portrait;
 - (void)quitRunningAppAndStart:(TemporaryApp *)app;
 - (NSInteger)requestForBitrate:(NSInteger)bitrateKbps;
 
