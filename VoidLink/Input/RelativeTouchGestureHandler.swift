@@ -72,6 +72,11 @@ import UIKit
         }
     }
 
+    /// Stops scroll inertia, e.g. when a finger lands again in native touch mode.
+    @objc func stopInertialScroll() {
+        stopInertialScrolling()
+    }
+
     private func releasePinchModifier() {
         guard ctrlDown else { return }
         LiSendKeyboardEvent(CommandManager.keyboardButtonMappings["CTRL"]!, CChar(KEY_ACTION_UP), 0)

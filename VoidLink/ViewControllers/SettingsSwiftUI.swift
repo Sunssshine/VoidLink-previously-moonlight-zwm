@@ -2643,7 +2643,8 @@ final class SettingsSession: NSObject, ObservableObject {
             ),
             toggleItem(
                 \.passthroughGestures,
-                isVisible: {$0.itemRegistry.touchMode.value == TouchMode.absolute.rawValue}
+                // Native touch: two-finger tap = right click, pan = wheel scroll, pinch = Ctrl+wheel.
+                isVisible: {[TouchMode.absolute.rawValue, TouchMode.native.rawValue].contains($0.itemRegistry.touchMode.value)}
             ),
             sliderItem(
                 \.scrollSensitivity,
@@ -2651,7 +2652,7 @@ final class SettingsSession: NSObject, ObservableObject {
                 clampedTo: 0...3,
                 valueText: { _, model in "\(Int((model.value * 100).rounded()))%" },
                  isVisible: { ($0.itemRegistry.touchMode.value == TouchMode.relative.rawValue && $0.itemRegistry.trackpadGestures.value != TrackpadGestureMode.nativeTrackpad.rawValue)
-                    || ($0.itemRegistry.touchMode.value == TouchMode.absolute.rawValue && $0.itemRegistry.passthroughGestures.value)}
+                    || ([TouchMode.absolute.rawValue, TouchMode.native.rawValue].contains($0.itemRegistry.touchMode.value) && $0.itemRegistry.passthroughGestures.value)}
             ),
             sliderItem(
                 \.pointerVelocityDivider,
@@ -2697,7 +2698,7 @@ final class SettingsSession: NSObject, ObservableObject {
                 \.ctrlDownForPinch,
                 isVisible: {($0.itemRegistry.touchMode.value == TouchMode.relative.rawValue
                              && $0.itemRegistry.trackpadGestures.value == TrackpadGestureMode.ctrlAndScroll.rawValue)
-                            || ($0.itemRegistry.touchMode.value == TouchMode.absolute.rawValue
+                            || ([TouchMode.absolute.rawValue, TouchMode.native.rawValue].contains($0.itemRegistry.touchMode.value)
                             && $0.itemRegistry.passthroughGestures.value)},
                 hasInfo: true
             ),
@@ -2709,7 +2710,7 @@ final class SettingsSession: NSObject, ObservableObject {
                 isVisible: {($0.itemRegistry.touchMode.value == TouchMode.relative.rawValue
                              && ($0.itemRegistry.trackpadGestures.value == TrackpadGestureMode.zoomViewport.rawValue
                                 || $0.itemRegistry.trackpadGestures.value == TrackpadGestureMode.ctrlAndScroll.rawValue))
-                            || ($0.itemRegistry.touchMode.value == TouchMode.absolute.rawValue
+                            || ([TouchMode.absolute.rawValue, TouchMode.native.rawValue].contains($0.itemRegistry.touchMode.value)
                             && $0.itemRegistry.passthroughGestures.value)},
             ),
             pickerItem(

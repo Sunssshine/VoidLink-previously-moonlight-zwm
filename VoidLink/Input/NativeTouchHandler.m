@@ -15,6 +15,21 @@
 
 #include <Limelight.h>
 
+// Native touch with desktop gestures ("Passthrough Gestures" in native touch mode).
+// One finger stays a real touch contact. Two fingers that land together become mouse input instead,
+// because many desktop apps (terminals, X11 apps) don't understand touch:
+//   two-finger tap -> right click between the fingers, two-finger pan -> wheel scroll, pinch -> Ctrl+wheel zoom.
+typedef NS_ENUM(NSInteger, HybridGestureState) {
+    HybridGestureNone,      // plain native touch
+    HybridGesturePending,   // two fingers down: native moves are held back until it is a tap or a pan
+    HybridGestureActive,    // converted to wheel scroll / zoom
+    HybridGestureConsumed,  // gesture handled: ignore every finger until all of them are lifted
+};
+
+static const CFTimeInterval kHybridSecondFingerWindow = 0.30; // the 2nd finger must land this soon after the 1st
+static const CFTimeInterval kHybridTapMaxDuration = 0.35;     // longer two-finger holds stay native touch
+static const CGFloat kHybridMoveThreshold = 10.0;             // points of travel that turn a tap into a pan
+
 @implementation NativeTouchHandler {
     __weak StreamView* streamView;
     bool activateCoordSelector;
@@ -43,6 +58,18 @@
     CGFloat slideGestureVerticalThreshold;
     CGFloat screenWidthWithThreshold;
     CGFloat _edgeTolerance;
+
+    // Desktop gestures; touched on the main thread only (native contacts are still sent on touchQueue).
+    bool hybridGesturesEnabled;
+    RelativeTouchGestureHandler *gestureHandler;
+    HybridGestureState hybridState;
+    NSMutableSet<UITouch *> *liveStreamTouches;      // finger touches currently down on the stream
+    NSMutableSet<UITouch *> *gestureTouches;         // fingers that belong to the current gesture
+    NSMutableDictionary<NSNumber *, NSValue *> *gestureStartLocations;
+    __weak UITouch *firstTouch;
+    CGPoint firstTouchStartLocation;
+    CFTimeInterval firstTouchTime;
+    CFTimeInterval gestureStartTime;
 }
 
 - (id)initWithView:(StreamView*)view settings:(TemporarySettings*)settings profile:(OSCProfile* )profile{
@@ -96,6 +123,16 @@
     
     [NativeTouchPointer initContextWithView:self->streamView profile:profile];
     //_touchesCapturedByOnScreenButtons = [[NSMutableSet alloc] init];
+
+    self->hybridGesturesEnabled = settings.passthroughGestures;
+    if (self->hybridGesturesEnabled) {
+        // Absolute mode gives plain wheel scroll and Ctrl+wheel pinch, never viewport zoom.
+        self->gestureHandler = [[RelativeTouchGestureHandler alloc] initWithStreamView:view touchMode:TouchModeAbsolute settings:settings];
+    }
+    self->hybridState = HybridGestureNone;
+    self->liveStreamTouches = [NSMutableSet set];
+    self->gestureTouches = [NSMutableSet set];
+    self->gestureStartLocations = [NSMutableDictionary dictionary];
     return self;
 }
 
@@ -240,14 +277,198 @@
     });
 }
 
+#pragma mark - Desktop gestures (main thread)
+
+- (CGFloat)gestureTravel {
+    StreamView *view = streamView;
+    if (!view) return 0;
+    CGFloat travel = 0;
+    for (UITouch *touch in gestureTouches) {
+        NSValue *start = gestureStartLocations[@((uintptr_t)touch)];
+        if (!start) continue;
+        CGPoint s = start.CGPointValue, p = [touch locationInView:view];
+        travel = MAX(travel, hypot(p.x - s.x, p.y - s.y));
+    }
+    return travel;
+}
+
+- (BOOL)firstFingerStayedPut {
+    UITouch *first = firstTouch;
+    StreamView *view = streamView;
+    if (!first || !view) return NO;
+    CGPoint p = [first locationInView:view];
+    return hypot(p.x - firstTouchStartLocation.x, p.y - firstTouchStartLocation.y) < kHybridMoveThreshold;
+}
+
+// Midpoint of the gesture fingers in video coordinates. Wheel and button events go to whatever is under
+// the mouse pointer, and native touches never move it, so the pointer is moved there first.
+- (BOOL)gestureCursorTarget:(CGPoint *)location videoSize:(CGSize *)videoSize {
+    StreamView *view = streamView;
+    if (!view || gestureTouches.count == 0) return NO;
+    CGFloat sumX = 0, sumY = 0;
+    for (UITouch *touch in gestureTouches) {
+        CGPoint p = [touch locationInView:view];
+        sumX += p.x;
+        sumY += p.y;
+    }
+    StreamInputGeometry geometry = view.inputGeometry;
+    CGSize size = geometry.videoRect.size;
+    if (size.width <= 0 || size.height <= 0) return NO;
+    CGPoint midpoint = CGPointMake(sumX / gestureTouches.count, sumY / gestureTouches.count);
+    *location = [self adjustCoordinatesForVideoArea:midpoint geometry:geometry];
+    *videoSize = size;
+    return YES;
+}
+
+// Ends the native contacts of the gesture fingers and keeps them from sending anything else.
+// Runs on touchQueue after any contact updates that are already queued.
+- (void)cancelNativeContactsForGesture {
+    NSSet<UITouch *> *touches = [gestureTouches copy];
+    dispatch_async(touchQueue, ^{
+        for (UITouch *touch in touches) {
+            NSNumber *key = @((uintptr_t)touch);
+            NSNumber *pointerId = [self retrievePointerIdFromDict:touch];
+            if (pointerId && ![self->blacklistedTouches containsObject:key]) {
+                LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL, pointerId.unsignedCharValue, 0, 0, 0, 0, 0, 0);
+                [self updateTrackPoint:pointerId position:CGPointZero phase:LI_TOUCH_EVENT_UP];
+            }
+            [self->blacklistedTouches addObject:key];
+        }
+    });
+}
+
+- (void)resetHybridGesture {
+    hybridState = HybridGestureNone;
+    [gestureTouches removeAllObjects];
+    [gestureStartLocations removeAllObjects];
+}
+
+- (void)hybridTouchesBegan:(NSSet *)streamTouches {
+    if (!hybridGesturesEnabled) return;
+    [gestureHandler stopInertialScroll];
+    StreamView *view = streamView;
+    CFTimeInterval now = CACurrentMediaTime();
+    NSMutableSet<UITouch *> *newFingers = [NSMutableSet set];
+    for (UITouch *touch in streamTouches) {
+        if (touch.type != UITouchTypeDirect) continue; // the Pencil keeps its native path
+        [newFingers addObject:touch];
+        [liveStreamTouches addObject:touch];
+        if (liveStreamTouches.count == 1) {
+            firstTouch = touch;
+            firstTouchStartLocation = [touch locationInView:view];
+            firstTouchTime = now;
+        }
+    }
+    if (newFingers.count == 0) return;
+
+    switch (hybridState) {
+        case HybridGestureNone:
+            // Only two fingers that land together are a gesture; a finger added to an ongoing touch stays native.
+            if (liveStreamTouches.count == 2 && !singleTouchDisabled
+                && now - firstTouchTime <= kHybridSecondFingerWindow && [self firstFingerStayedPut]) {
+                hybridState = HybridGesturePending;
+                gestureStartTime = now;
+                [gestureTouches setSet:liveStreamTouches];
+                [gestureStartLocations removeAllObjects];
+                for (UITouch *touch in gestureTouches) {
+                    gestureStartLocations[@((uintptr_t)touch)] = [NSValue valueWithCGPoint:[touch locationInView:view]];
+                }
+            }
+            break;
+        case HybridGesturePending:
+            // A third finger: leave it all to the host as plain touches (system gestures etc.).
+            [self resetHybridGesture];
+            break;
+        case HybridGestureActive:
+        case HybridGestureConsumed:
+            [gestureTouches unionSet:newFingers]; // swallowed until every finger is lifted
+            break;
+    }
+}
+
+- (void)hybridTouchesMoved:(UIEvent *)event {
+    if (!hybridGesturesEnabled) return;
+    if (hybridState == HybridGesturePending && [self gestureTravel] >= kHybridMoveThreshold) {
+        hybridState = HybridGestureActive;
+        [self cancelNativeContactsForGesture];
+        CGPoint location;
+        CGSize videoSize;
+        if ([self gestureCursorTarget:&location videoSize:&videoSize]) {
+            LiSendMousePositionEvent((short)location.x, (short)location.y, (short)videoSize.width, (short)videoSize.height);
+        }
+    }
+    if (hybridState == HybridGestureActive) {
+        [gestureHandler handleGestureWith:event];
+    }
+}
+
+- (void)hybridTouchesEnded:(NSSet *)streamTouches {
+    if (!hybridGesturesEnabled) return;
+    BOOL gestureFingerLifted = NO;
+    for (UITouch *touch in streamTouches) {
+        [liveStreamTouches removeObject:touch];
+        if ([gestureTouches containsObject:touch]) gestureFingerLifted = YES;
+    }
+
+    if (gestureFingerLifted) {
+        switch (hybridState) {
+            case HybridGesturePending:
+                if (CACurrentMediaTime() - gestureStartTime <= kHybridTapMaxDuration
+                    && [self gestureTravel] < kHybridMoveThreshold) {
+                    // Two-finger tap: right click between the fingers, after the native contacts are cancelled.
+                    [self cancelNativeContactsForGesture];
+                    CGPoint location;
+                    CGSize videoSize;
+                    if ([self gestureCursorTarget:&location videoSize:&videoSize]) {
+                        dispatch_async(touchQueue, ^{
+                            LiSendMousePositionEvent((short)location.x, (short)location.y, (short)videoSize.width, (short)videoSize.height);
+                            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
+                            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+                        });
+                    }
+                    hybridState = HybridGestureConsumed;
+                } else {
+                    // A long two-finger hold was ordinary multi-touch: its contacts simply continue and end natively.
+                    [self resetHybridGesture];
+                }
+                break;
+            case HybridGestureActive:
+                [gestureHandler endGestureWithStartInertialScroll:YES];
+                hybridState = HybridGestureConsumed;
+                break;
+            default:
+                break;
+        }
+    }
+    if (liveStreamTouches.count == 0) [self resetHybridGesture];
+}
+
+// Touches whose native contact must not start (fingers added to a gesture that is already handled).
+- (NSSet *)hybridTouchesWithoutNativeDown {
+    return (hybridState == HybridGestureActive || hybridState == HybridGestureConsumed) ? [gestureTouches copy] : [NSSet set];
+}
+
+// Touches whose native moves are held back while a gesture is pending or handled.
+- (NSSet *)hybridTouchesWithoutNativeMove {
+    return hybridState != HybridGestureNone ? [gestureTouches copy] : [NSSet set];
+}
+
+#pragma mark - Touch events
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     NSSet *streamTouches = [self streamTouchesFrom:touches ending:NO];
     BOOL shouldSend = [self shouldSendContactUpdateForEvent:event];
+    [self hybridTouchesBegan:streamTouches];
+    NSSet *noNativeDown = [self hybridTouchesWithoutNativeDown];
     dispatch_async(touchQueue, ^{
         for (UITouch *touch in streamTouches) {
             if (![self handleTouchDown:touch]) continue;
             NSNumber *pointerId = [self retrievePointerIdFromDict:touch];
             if (self->activateCoordSelector) [self populatePointerObjIntoDict:touch];
+            if ([noNativeDown containsObject:touch]) {
+                [self->blacklistedTouches addObject:@((uintptr_t)touch)];
+                continue;
+            }
             if (shouldSend) [self sendTouchEvent:touch pointerId:pointerId.unsignedCharValue type:LI_TOUCH_EVENT_DOWN];
             if (self->trackPointEnabled) {
                 [self updateTrackPoint:pointerId position:[touch locationInView:self->streamView] phase:LI_TOUCH_EVENT_DOWN];
@@ -259,12 +480,14 @@
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
     NSSet *streamTouches = [self streamTouchesFrom:touches ending:NO];
     BOOL shouldSend = [self shouldSendContactUpdateForEvent:event];
+    [self hybridTouchesMoved:event];
+    NSSet *noNativeMove = [self hybridTouchesWithoutNativeMove];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 0), touchQueue, ^{
         for (UITouch *touch in streamTouches) {
             NSNumber *pointerId = [self retrievePointerIdFromDict:touch];
             if (!pointerId) continue;
             if (self->activateCoordSelector) [self updatePointerObjInDict:touch];
-            if (shouldSend) [self sendTouchEvent:touch pointerId:pointerId.unsignedCharValue type:LI_TOUCH_EVENT_MOVE];
+            if (shouldSend && ![noNativeMove containsObject:touch]) [self sendTouchEvent:touch pointerId:pointerId.unsignedCharValue type:LI_TOUCH_EVENT_MOVE];
             [[self getPointerObjFromDict:touch] doesNeedResetCoords];
             if (self->trackPointEnabled) {
                 [self updateTrackPoint:pointerId position:[touch locationInView:self->streamView] phase:LI_TOUCH_EVENT_MOVE];
@@ -275,6 +498,7 @@
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     NSSet *streamTouches = [self streamTouchesFrom:touches ending:YES];
+    [self hybridTouchesEnded:streamTouches]; // before the queue block: a cancelled contact must not send UP
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 0), touchQueue, ^{
         for (UITouch *touch in streamTouches) {
             NSNumber *pointerId = [self retrievePointerIdFromDict:touch];
