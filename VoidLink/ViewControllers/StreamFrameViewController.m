@@ -1806,6 +1806,17 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     [self->_streamMan.videoRenderer resetFramePacing];
     _isRestoringFromPiP = NO;
+
+#if !TARGET_OS_TV
+    // Turns while the app was off screen or in picture in picture were not followed. Check once the
+    // app is back and picture in picture has stopped.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *window = self.view.window;
+        if (window && self.navigationController.topViewController == self) {
+            [self beginOrientationRestartForSize:window.bounds.size coordinator:nil];
+        }
+    });
+#endif
 }
 
 // This fires when the home button is pressed
@@ -2583,6 +2594,11 @@ static NSUInteger restartCoverGeneration;
     static CFTimeInterval lastRestart = 0;
     static BOOL lastRestartPortrait = NO;
     if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return NO;
+    // iPadOS also turns the window of an app that leaves the screen (snapshots for the app switcher
+    // in both orientations, picture in picture). That is not the device turning: only an app on
+    // screen follows. A turn made meanwhile is picked up in applicationDidBecomeActive.
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return NO;
+    if (self.pipController.isPictureInPictureActive) return NO;
     if (size.width <= 0 || size.height <= 0) return NO;
     BOOL portraitTarget = size.height > size.width;
     BOOL portraitStream = self.streamConfig.height > self.streamConfig.width;
