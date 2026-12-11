@@ -2278,6 +2278,13 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 - (void) videoContentShown {
     dispatch_async(dispatch_get_main_queue(), ^{
 #if !TARGET_OS_TV
+        // The window may have turned while no stream view was there to notice (between two streams,
+        // or while this one was connecting): then this stream has the old shape. Start it again.
+        UIWindow *window = self.view.window;
+        if (window && self.navigationController.topViewController == self &&
+            [self beginOrientationRestartForSize:window.bounds.size coordinator:nil]) {
+            return;
+        }
         [StreamFrameViewController hideRestartCoverAnimated:YES];
 #endif
         [self->_spinner stopAnimating];
@@ -2574,14 +2581,18 @@ static NSUInteger restartCoverGeneration;
 - (BOOL)beginOrientationRestartForSize:(CGSize)size
                            coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     static CFTimeInterval lastRestart = 0;
+    static BOOL lastRestartPortrait = NO;
     if (![MainFrameViewController streamFollowsOrientation] || [self isAirPlaying]) return NO;
     if (size.width <= 0 || size.height <= 0) return NO;
     BOOL portraitTarget = size.height > size.width;
     BOOL portraitStream = self.streamConfig.height > self.streamConfig.width;
     if (portraitTarget == portraitStream) return NO;
-    // Never restart in a loop if the swapped resolution cannot be applied for some reason
-    if (CACurrentMediaTime() - lastRestart < 3.0) return NO;
-    lastRestart = CACurrentMediaTime();
+    // Never restart in a loop: a second restart towards the same orientation right after the first
+    // means that the swapped resolution cannot be applied. A turn the other way is always followed.
+    CFTimeInterval now = CACurrentMediaTime();
+    if (portraitTarget == lastRestartPortrait && now - lastRestart < 10.0) return NO;
+    lastRestart = now;
+    lastRestartPortrait = portraitTarget;
     Log(LOG_I, @"Window orientation changes: restarting the stream with the swapped resolution");
 
     UIWindow *window = self.view.window;
